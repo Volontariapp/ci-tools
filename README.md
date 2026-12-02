@@ -1,46 +1,77 @@
-# Volontariapp - CI Tools & Orchestration
+# ci-tools
 
-Ce dépôt agit comme le **centre névralgique** de l'Intégration et du Déploiement Continus (CI/CD) de Volontariapp.
+Shared CI/CD building blocks for every Volontariapp repository: reusable GitHub Actions workflows, composite actions, validation scripts and the Docker Compose stack used for local development and end-to-end tests.
 
-Dans une architecture distribuée (Microservices, API Gateway, Monorepo NPM partagé, Mobile App), la duplication des pipelines GitHub Actions devient rapidement ingérable. Ce repository résout ce problème en hébergeant une suite d'**Actions Composites**, de **Workflows Réutilisables** et de **Scripts de validation** qui sont appelés dynamiquement par tous les autres dépôts de l'écosystème.
+## Overview
 
----
-
-## Architecture des Pipelines CI/CD
-
-Le dossier `.github/workflows/` contient l'ensemble des orchestrateurs et pipelines standardisés de Volontariapp. Chaque microservice s'appuie sur ces fichiers pour garantir des règles strictes de build et de déploiement.
-
-### 1. Workflows de Microservices (Services CI)
-Ces workflows garantissent qu'un microservice est fonctionnel, packagé et disponible :
-- **`service-ci.yml`** : Pipeline d'intégration continu standard pour un microservice (Lint, Tests Unitaires, Couverture de code).
-- **`service-docker-smoke.yml`** : Valide qu'un microservice démarre correctement et répond à ses sondes de vitalité (Health Checks) dans un environnement Docker isolé, avant tout déploiement.
-- **`service-docker-build-push.yml`** : Compile l'image Docker finale (optimisée pour la production) et la pousse vers le registre **GitHub Container Registry (GHCR)**.
-
-### 2. Validation de l'Écosystème (E2E & Matrix)
-L'architecture de tests bout-en-bout (E2E) est capable de tester dynamiquement une branche spécifique d'un microservice contre les branches `main` de tous les autres services.
-- **`e2e-orchestrator.yml`** : Orchestre le démarrage des bases de données et des microservices, puis exécute la suite de tests E2E centralisée.
-- **`e2e-matrix-checker.yml`** : Protège la branche `main` en vérifiant qu'aucune PR ne tente de fusionner une configuration pointant vers des images de test ou de feature (validation de la matrice de déploiement).
-
-### 3. Usine Logicielle NPM (`npm-packages`)
-Le monorepo des librairies partagées possède un cycle de vie complexe géré via *Changesets* :
-- **`npm-packages-pipeline.yml` / `npm-packages-test-build.yml`** : Isole les tests et les builds pour chaque librairie modifiée.
-- **`npm-packages-orchestrate.yml` / `npm-packages-release.yml`** : Automatise la publication des librairies sur le registre NPM privé, gère le bump sémantique des versions et génère les changelogs automatiquement.
-- **`npm-packages-emergency-release.yml`** : Pipeline spécifique pour les correctifs critiques hors du cycle standard.
-
-### 4. Synchronisation Globale (GitOps)
-- **`proto-sync.yml` & `proto-reset.yml`** : Maintient la stricte cohérence des contrats gRPC (Protobuf). Lorsqu'un `.proto` est modifié, ce workflow génère les typages TypeScript et les synchronise automatiquement à travers les dépôts (via Pull Requests automatisées).
-- **`sync-all.yml`** : Clone l'intégralité des dépôts de l'organisation pour propager massivement une mise à jour des pointeurs de configuration CI.
+- Service, runner, mobile and NPM package repositories call the reusable workflows of this repository instead of duplicating their pipelines.
+- Each consuming repository embeds `ci-tools` as a Git submodule (scripts are called as `./ci-tools/scripts/...`). `sync-all.yml` bumps that submodule in every repository on each push to `main`.
+- `docker-compose.yml` starts the whole platform from prebuilt GHCR images, for local work and for the E2E job.
 
 ---
 
-## Actions Composites Réutilisables
+## Reusable workflows (`.github/workflows/`)
 
-Situées dans `.github/actions/`, ces actions encapsulent de la logique de bas niveau pour rendre les workflows principaux plus propres.
+Unless stated otherwise, a workflow is called with `uses: Volontariapp/ci-tools/.github/workflows/<file>@main`.
 
-### `setup-node-yarn`
-Action composite sur-optimisée qui configure le contexte Node.js et Yarn de manière déterministe. Elle masque la complexité de l'activation de `corepack`, la gestion du cache des dépendances et de la version stricte de Node.
+### Microservices
+- **`service-ci.yml`**: build, database migrations, unit and integration tests, security scan, and checks that `package.json` does not depend on temporary (snapshot) versions.
+- **`service-docker-smoke.yml`**: builds the Docker image, starts it with its dependencies and checks its health endpoint before running the service tests.
+- **`service-docker-build-push.yml`**: builds the production image (and the optional E2E image) and pushes it to the GitHub Container Registry (GHCR). On pull requests it requires the `docker-and-e2e` label.
 
-**Exemple d'utilisation dans un autre repo :**
+### Runners
+- **`runner-pipeline.yml`**: CI/CD for the runner repositories (`outbox-runners`, `workers-runners`, `post-processors-runner`): detects which sub-services changed, lints, builds, runs integration tests, builds the images and, on `main`, updates the image references in the `deploy` repository (`update-deploy` action).
+
+### Mobile app
+- **`nativapp-ci.yml`**: Expo CI for `nativapp`: lint, tests, React Doctor, type check, Expo prebuild and EAS build dry run.
+
+### End-to-end tests
+An E2E run tests one branch of a service against the branches listed in its `e2e-matrix.json` (normally `main` for every other service).
+- **`e2e-orchestrator.yml`**: requires the `docker-and-e2e` label on pull requests, generates certificates, resolves image tags, pulls the images, runs every migration, starts the `e2e` profile and runs the `api-gateway-e2e` test suite. When a step fails, it collects diagnostics and uploads them as the `e2e-diagnostics` artifact (kept 7 days).
+- **`e2e-matrix-checker.yml`**: fails if `e2e-matrix.json` points any other service to a branch other than `main`, so that a pull request cannot be merged against feature images.
+
+### NPM packages (`npm-packages`)
+The shared packages monorepo uses Changesets. `npm-packages-pipeline.yml` is the entry point and chains the following jobs:
+- **`npm-packages-changelog.yml`**: changelog compliance (`scripts/check-changelogs.sh` in `npm-packages`).
+- **`npm-packages-orchestrate.yml`**: computes the CI plan (changed packages, build matrix, topological publish order, snapshot suffix).
+- **`npm-packages-test-build.yml`**: builds and tests each changed package in a matrix, with a test database and MinIO.
+- **`npm-packages-snap-release.yml`**: on pull requests, publishes snapshot versions (`<version>-snap-<short sha>`) to npm and comments them on the PR.
+- **`npm-packages-release.yml`**: on `main`, publishes the definitive versions to npm.
+
+Called separately:
+- **`npm-packages-emergency-release.yml`**: publishes, for every package, versions that are missing from the registry, outside the normal cycle.
+- **`maintenance-changelog-checker.yml`**: called by [changelog-checker](https://github.com/Volontariapp/changelog-checker). Tests the CLI and, on `main`, commits its binaries to `npm-packages/tools/`.
+
+### Protobuf contracts
+- **`proto-sync.yml`**: called by `proto-registry`. Lints the `.proto` files, regenerates the TypeScript contracts and opens a version bump PR in `npm-packages`.
+- **`proto-reset.yml`**: emergency full regeneration, triggered by the `reset` label on a `proto-registry` pull request.
+
+### Cross-cutting
+- **`security-scan.yml`**: Trivy filesystem scan (vulnerabilities, secrets, misconfigurations).
+- **`pr-ready-notify.yml`**: sends one Discord message per pull request once its CI is green and it has no merge conflict (Dependabot PRs, or PRs labelled `notify-discord`). See the header of the file for the caller snippet.
+
+### Workflows that run in this repository
+- **`sync-all.yml`** (push to `main`): updates the `ci-tools` submodule in every repository and pushes the bump to their `main`.
+- **`sync-dependabot.yml`**: renders `templates/dependabot/` with `scripts/render-dependabot.py` and opens one PR per repository.
+- **`ghcr-cleanup.yml`** (weekly, Sunday 03:00 UTC, or manual): deletes old GHCR images.
+- **`security.yml`**: runs `security-scan.yml` on this repository.
+- **`validate-compose.yml`**: runs `docker compose config` on both compose files and their profiles.
+
+---
+
+## Composite actions (`.github/actions/`)
+
+| Action | Purpose |
+| --- | --- |
+| `setup-node-yarn` | Enables Corepack and sets up Node.js (default `24.14.0`), with optional cache settings |
+| `setup-git` | Configures Git for the `github-actions[bot]` user |
+| `docker-build-push` | Builds and pushes an image to GHCR, with an optional E2E image |
+| `update-deploy` | Updates the submodule and, optionally, the image references in the `deploy` repository |
+| `create-bump-pr` | Bumps versions, updates changelogs and opens a PR for modified packages |
+| `domain-package-ci` | Builds and tests a domain package with its database migrations |
+| `validate-package-versions` | Enforces the versioning rules of `package.json` |
+
+Example from another repository:
 ```yaml
 - name: Setup Node & Yarn
   uses: Volontariapp/ci-tools/.github/actions/setup-node-yarn@main
@@ -50,67 +81,101 @@ Action composite sur-optimisée qui configure le contexte Node.js et Yarn de man
 
 ---
 
-## Outils & Scripts de Validation (`scripts/`)
+## Scripts (`scripts/`)
 
-### `e2e-matrix-parsing.sh`
-Ce script Bash est le cœur du routage dynamique des images Docker. Il lit le fichier `e2e-matrix.json` et convertit les branches Git en Tags Docker pour préparer l'environnement (`main` devient `latest`, `feat/auth` devient `feat-auth`). Il crache un fichier `.env` parfaitement formaté pour `docker-compose`.
-
-### `validate-matrix-main.sh`
-Il s'agit d'un script de gouvernance. Il parse la matrice des versions et retourne un code d'erreur (Fail CI) si un service est configuré pour dépendre d'une branche autre que `main`. Ce script est systématiquement appelé avant d'autoriser une fusion (Merge) vers la branche principale.
+| Script | Purpose |
+| --- | --- |
+| `e2e-matrix-parsing.sh` | Reads `e2e-matrix.json` and writes one `<SERVICE>_TAG` variable per service to `.env` (and `$GITHUB_ENV`): `main` becomes `latest`, `feat/auth` becomes `feat-auth`. The current repository always uses its own branch and must not appear in the matrix. |
+| `validate-matrix-main.sh` | Fails when a service of `e2e-matrix.json` (other than the current one) does not point to `main`. Used by `e2e-matrix-checker.yml`. |
+| `e2e-services.txt` | List of services allowed in `e2e-matrix.json`, shared by the two scripts above. |
+| `e2e-collect-diagnostics.sh` | Collects container logs, outbox tables and Redis stream lengths after a failed E2E run. |
+| `generate-certs.sh` | Generates the certificates mounted into the containers (`./certs`). |
+| `init-buckets.sh` | Creates the MinIO buckets (run by `minio-init`). |
+| `nuke-db.sh` | Wipes local data: truncates the main tables of `ms_event`, `ms_user` and `ms_post` and deletes every Neo4j node. |
+| `render-dependabot.py` | Renders a `dependabot.yml` from `templates/dependabot/`. |
 
 ---
 
-## Infrastructure d'Intégration & Développement (`docker-compose.yml`)
+## Docker Compose stack (`docker-compose.yml`)
 
-Ce dépôt fournit également le **Docker Compose** maître utilisé par la CI (et localement par les développeurs) pour orchestrer l'intégralité de la plateforme sur le `volontariapp-network`.
+All containers share the `volontariapp-network` network. No source code is built by default: application images are pulled from GHCR, with a tag chosen by an environment variable (default `latest`).
 
-### Stratégie Hybride (GHCR)
-Par défaut, ce fichier de composition ne "build" aucun code source. Il va chercher les images précompilées (tag `latest`) sur le **GHCR**. Cela permet de lever l'intégralité du cluster applicatif en quelques secondes.
+| Variable | Images |
+| --- | --- |
+| `API_GATEWAY_TAG` | `api-gateway`, `api-gateway-e2e` |
+| `MS_USER_TAG`, `MS_POST_TAG`, `MS_EVENT_TAG`, `MS_SOCIAL_TAG`, `MS_STORAGE_TAG`, `MS_RANKING_TAG` | the matching `ms-*` service and its migration job |
+| `WS_SERVICE_TAG` | `ws-service` |
+| `OUTBOX_RUNNERS_TAG` | `outbox-*` runners |
+| `POST_PROCESSORS_RUNNER_TAG` | `post-processor-*` runners |
+| `WORKERS_RUNNERS_TAG` | `worker-*` runners |
 
-| Service       | Variable d'Environnement | Tag par défaut |
-| ------------- | ------------------------ | -------------- |
-| `api-gateway` | `API_GATEWAY_TAG`        | `latest`       |
-| `ms-user`     | `MS_USER_TAG`            | `latest`       |
-| `ms-post`     | `MS_POST_TAG`            | `latest`       |
-| `ms-event`    | `MS_EVENT_TAG`           | `latest`       |
-| `ms-social`   | `MS_SOCIAL_TAG`          | `latest`       |
+### Profiles
 
-### Profils Docker & Développement Local
-Pour construire un service spécifique localement (depuis les sources), nous utilisons le fichier `docker-compose.override.yml` combiné aux **Profils Docker**.
+| Profile | Services |
+| --- | --- |
+| (none) | PostgreSQL databases (one per domain, PostGIS for events), Neo4j, two Redis instances, ClamAV, MinIO and Toxiproxy. `api-gateway` and every `ms-*` service are added when `docker-compose.yml` is passed alone with `-f` (as the E2E job does); a plain `docker compose` also loads `docker-compose.override.yml`, which moves them behind profiles |
+| `e2e` | adds `ws-service`, the outbox, worker and post-processor runners, and `api-gateway-e2e` (the runners are kept out of the default profile so that a local `docker compose up` does not start a second consumer next to runners started on the host) |
+| `migrations` | one `*-migration` job per database, and `minio-init` |
+| `monitoring` | OpenTelemetry Collector, Jaeger and the Datadog agent |
+
+`docker-compose.override.yml` is loaded automatically by a plain `docker compose` in this directory. It moves `api-gateway` under the `local-api-gateway` and `e2e` profiles and each `ms-*` service under a `local-<service>` profile (for example `local-ms-user`), where the image is replaced by a local build (`Dockerfile` of the current directory).
 
 ```bash
-# Lancer uniquement les bases de données (PostgreSQL, Neo4j, Redis)
+# Infrastructure only (databases, Redis, MinIO, ClamAV, Toxiproxy)
 docker compose up -d
 
-# Lancer l'infrastructure complète pour les tests End-to-End
-docker compose --profile e2e up -d
+# Infrastructure, api-gateway and the ms-* services from GHCR images
+docker compose -f docker-compose.yml up -d
 
-# Remplacer l'image distante de ms-user par un build local à chaud
+# Full stack for end-to-end tests (what the E2E job starts)
+docker compose -f docker-compose.yml --profile e2e up -d
+
+# Replace the remote ms-user image by a local build
 docker compose -f docker-compose.yml -f docker-compose.override.yml --profile local-ms-user up -d --build
 ```
 
-### Injection de pannes (Toxiproxy)
-Pour tester ce qui se passe quand un lien entre deux services tombe ou ralentit, un relais TCP ([Toxiproxy](https://github.com/Shopify/toxiproxy)) se place entre l'appelant et l'appelé. Tant que le relais est actif, il est transparent.
+`testing/docker-compose.yml` is a smaller stack for integration tests: PostGIS (`postgres`) and Neo4j by default, plus `test-db` (PostgreSQL) and `redis` in the `test` profile.
 
-- `toxiproxy/proxies.json` déclare les relais, chacun nommé `<appelant>__<appelé>` avec son propre port d'écoute (un relais par couple appelant/appelé : couper `ms-post` vers `ms-storage` ne touche pas `ms-event` vers `ms-storage`). Toxiproxy les crée au démarrage (`-config`).
-- La variable d'adresse de l'appelant pointe vers le relais au lieu de l'appelé. Aujourd'hui : `MS_STORAGE_URL` de `ms-post` (`toxiproxy:17001`) et de `ms-event` (`toxiproxy:17002`). `ms-user` et `api-gateway` appellent `ms-storage` directement.
-- `api-gateway-e2e` reçoit `TOXIPROXY_URL` (`http://toxiproxy:8474`), l'API HTTP de Toxiproxy, interne au réseau du compose.
+### Fault injection (Toxiproxy)
 
-Pour ajouter un lien : une entrée dans `toxiproxy/proxies.json` avec un nouveau port, puis la variable d'adresse de l'appelant (dans son bloc `environment`) vers `toxiproxy:<port>`.
+To test what happens when a link between two services goes down or slows down, a TCP relay ([Toxiproxy](https://github.com/Shopify/toxiproxy)) sits between the caller and the callee. While the relay is enabled, it is transparent.
+
+- `toxiproxy/proxies.json` declares the relays, each named `<caller>__<callee>` with its own listen port (one relay per caller/callee pair: cutting `ms-post` to `ms-storage` does not affect `ms-event` to `ms-storage`). Toxiproxy creates them at startup (`-config`).
+- The caller's address variable points to the relay instead of the callee. Today: `MS_STORAGE_URL` of `ms-post` (`toxiproxy:17001`) and of `ms-event` (`toxiproxy:17002`). `ms-user` and `api-gateway` call `ms-storage` directly.
+- `api-gateway-e2e` receives `TOXIPROXY_URL` (`http://toxiproxy:8474`), the Toxiproxy HTTP API, internal to the compose network.
+
+To add a link: add an entry to `toxiproxy/proxies.json` with a new port, then point the caller's address variable (in its `environment` block) to `toxiproxy:<port>`.
 
 ```bash
-# Couper un lien, puis le rétablir
+# Cut a link, then restore it
 curl -X POST -H 'Content-Type: application/json' http://toxiproxy:8474/proxies/ms-post__ms-storage -d '{"enabled": false}'
 curl -X POST -H 'Content-Type: application/json' http://toxiproxy:8474/proxies/ms-post__ms-storage -d '{"enabled": true}'
 
-# Simuler un appelé qui ne répond plus (données retenues, l'appelant atteint sa deadline)
+# Simulate a callee that stops answering (data held back, the caller reaches its deadline)
 curl -X POST -H 'Content-Type: application/json' http://toxiproxy:8474/proxies/ms-post__ms-storage/toxics \
   -d '{"name": "hold", "type": "timeout", "stream": "downstream", "toxicity": 1.0, "attributes": {"timeout": 0}}'
 curl -X DELETE http://toxiproxy:8474/proxies/ms-post__ms-storage/toxics/hold
 ```
 
-Points d'attention :
-- Un lien coupé l'est pour **tous** les tests qui tournent en même temps : lancer les suites de panne seules, après les autres.
-- Après un rétablissement, le client gRPC se reconnecte avec un délai d'environ 1 s (mesuré avec un client `@grpc/grpc-js` simple) : attendre avec `eventually`, jamais un appel immédiat.
-- Coupé, un client gRPC voit `UNAVAILABLE` en quelques millisecondes ; avec le `timeout` ci-dessus, `DEADLINE_EXCEEDED` à l'échéance de l'appel.
+Caveats:
+- A cut link is cut for **every** test running at the same time: run the fault suites alone, after the others.
+- After a restore, the gRPC client reconnects after about 1 s (measured with a plain `@grpc/grpc-js` client): wait with `eventually`, never with an immediate call.
+- While the link is cut, a gRPC client sees `UNAVAILABLE` within a few milliseconds; with the `timeout` toxic above, it sees `DEADLINE_EXCEEDED` when the call deadline expires.
 
+---
+
+## Git hooks
+
+`.githooks/pre-commit` runs the skill check of the Volontariapp meta workspace when this repository is cloned inside it, and does nothing otherwise.
+
+## License
+
+[MIT](LICENSE)
+
+## Related repositories
+
+- [deploy](https://github.com/Volontariapp/deploy): Kubernetes manifests updated by the runner pipeline
+- [npm-packages](https://github.com/Volontariapp/npm-packages): shared packages built by the NPM workflows
+- [proto-registry](https://github.com/Volontariapp/proto-registry): gRPC contracts synced by `proto-sync.yml`
+- [changelog-checker](https://github.com/Volontariapp/changelog-checker)
+- [Volontariapp organization](https://github.com/Volontariapp)
